@@ -735,6 +735,12 @@ namespace XboxGamingBarHelper.IPC
                     return true;
                 }
 
+                if (!string.IsNullOrEmpty(imagePath) && IsTrustedExternalClient(imagePath))
+                {
+                    description += " (allowed: trusted external client)";
+                    return true;
+                }
+
                 if (VerificationDisabledByAdmin())
                 {
                     description += " (allowed: verification disabled by HKLM policy)";
@@ -746,6 +752,67 @@ namespace XboxGamingBarHelper.IPC
             {
                 CloseHandle(hProcess);
             }
+        }
+
+        /// <summary>
+        /// Companion apps allowed to talk to the helper (currently the LegionDeck launcher).
+        /// Trusted when either:
+        /// (a) the exe is one of KnownExternalClientExes AND lives directly in
+        ///     %ProgramFiles%\LegionDeck (admin-only to write by default), or
+        /// (b) its full path is listed in HKLM\SOFTWARE\GoTweaks\TrustedClientPaths
+        ///     (REG_MULTI_SZ, admin-only to set). Intended for development builds; note a
+        ///     path in a user-writable folder can be swapped by any process of the user.
+        /// Unlike DisablePipeClientVerification this keeps verification on for everyone else.
+        /// </summary>
+        private static readonly string[] KnownExternalClientExes = { "LegionDeck.GUI.exe", "LegionDeck.CLI.exe" };
+
+        internal static bool IsTrustedExternalClient(string imagePath)
+        {
+            try
+            {
+                string fullPath = Path.GetFullPath(imagePath);
+                string fileName = Path.GetFileName(fullPath);
+                string dir = (Path.GetDirectoryName(fullPath) ?? "").TrimEnd('\\');
+
+                bool knownExe = false;
+                foreach (var exe in KnownExternalClientExes)
+                {
+                    if (string.Equals(fileName, exe, StringComparison.OrdinalIgnoreCase)) { knownExe = true; break; }
+                }
+                if (knownExe)
+                {
+                    string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                    if (!string.IsNullOrEmpty(programFiles))
+                    {
+                        string legionDeckDir = Path.GetFullPath(Path.Combine(programFiles, "LegionDeck")).TrimEnd('\\');
+                        if (string.Equals(dir, legionDeckDir, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+
+                using (var baseKey = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64))
+                using (var key = baseKey.OpenSubKey(@"SOFTWARE\GoTweaks"))
+                {
+                    if (key?.GetValue("TrustedClientPaths") is string[] paths)
+                    {
+                        foreach (var p in paths)
+                        {
+                            if (string.IsNullOrWhiteSpace(p)) continue;
+                            try
+                            {
+                                if (string.Equals(Path.GetFullPath(p.Trim()), fullPath, StringComparison.OrdinalIgnoreCase))
+                                    return true;
+                            }
+                            catch { /* ignore malformed entries */ }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug($"IsTrustedExternalClient check failed: {ex.Message}");
+            }
+            return false;
         }
 
         private static bool IsTrustedHelperImage(string imagePath)
