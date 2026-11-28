@@ -1462,6 +1462,17 @@ namespace XboxGamingBarHelper
                     {
                         Logger.Info("Labs: Sent focus widget command via Named Pipe");
                         focusedViaPipe = true;
+
+                        // Post-hibernate zombie UWP widgets can still be connected to the pipe when
+                        // Legion R is pressed, acknowledge Labs_FocusWidget, and then immediately get
+                        // suspended/closed by Windows ~500ms later. If the pipe drops right after
+                        // sending focus, fall through to ms-gamebar:activate so a fresh widget spawns.
+                        await Task.Delay(800);
+                        if (!IsPipeConnected)
+                        {
+                            Logger.Info("Labs: Widget pipe disconnected right after focus command - activating fresh widget via protocol URI");
+                            focusedViaPipe = false;
+                        }
                     }
                     else
                     {
