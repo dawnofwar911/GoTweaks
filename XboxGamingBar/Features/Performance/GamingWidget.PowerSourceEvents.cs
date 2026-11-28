@@ -53,7 +53,7 @@ namespace XboxGamingBar
             if (isUnloading) return;
 
             // Update the active profile indicator when power source changes
-            _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+            TryRunOnDispatcher(() =>
             {
                 if (isUnloading) return;
 
@@ -81,7 +81,7 @@ namespace XboxGamingBar
                 {
                     Logger.Info("Power source change: Skipping TDP reapply - Default Game Profile is active");
                 }
-            });
+            }, "PowerManager_PowerSourceChanged");
         }
 
         /// <summary>

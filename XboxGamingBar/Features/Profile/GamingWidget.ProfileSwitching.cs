@@ -176,12 +176,22 @@ namespace XboxGamingBar
             }
 
             // Option A: When Default Game Profile is active, user fine-tuning adjustments are saved
-            // specifically to the per-game profile (Game_<gameName>), keeping Global untouched!
+            // to the game's per-game profile (Game_<gameName>) ONLY if the user already has one,
+            // keeping Global untouched. Never create a per-game profile from here: doing so made
+            // any DGP tweak (and the DGP apply itself, via the FPS debounce) silently create a
+            // Game_ profile, which then auto-enabled the per-game toggle and shadowed DGP for
+            // that game from then on. Without a per-game profile the tweak stays a session-only
+            // adjustment on top of the Default Game Profile (upstream behaviour).
             if (defaultGameProfileEnabled?.Value == true)
             {
+                if (HasValidGame(currentGameName) && !HasAnyGameProfile(currentGameName))
+                {
+                    Logger.Debug($"Default Game Profile active and no per-game profile for '{currentGameName}' - not creating one; skipping save");
+                    return;
+                }
+
                 if (HasValidGame(currentGameName))
                 {
-                    LoadOrCreateGameProfiles();
                     bool perGamePowerSourceSplit = GetPerGamePowerSourceProfileEnabled(currentGameName);
                     if (perGamePowerSourceSplit)
                     {
@@ -336,17 +346,12 @@ namespace XboxGamingBar
             Logger.Info($"Saving profile {profileName}: TDP={profile.TDP}W");
             SaveProfileToStorage(profileName, profile);
 
-            // Per-state profile edited → refresh the helper's AC/DC cache so it
-            // applies the new values on transitions without the widget awake.
-            // GetProfile returned the same instance SendPowerSourceProfileValues
-            // reads, so the in-memory pair is already up to date; only the pipe
-            // sync was missing (#94 item 3: AutoTDP edits in a game AC/DC
-            // profile never reached the helper until the next reconnect).
-            if (profileName == "AC" || profileName == "DC"
-                || profileName.EndsWith("_AC") || profileName.EndsWith("_DC"))
-            {
-                SendPowerSourceProfileValuesToHelper();
-            }
+            // Refresh the helper's AC/DC cache on every profile save (including Global / single
+            // profiles when AC/DC split is disabled). SendPowerSourceProfileValuesToHelper()
+            // populates both AcTdp and DcTdp from globalProfile when split is off; skipping it
+            // leaves PowerSourceProfileState stale so AC/DC transitions and hibernate wakes
+            // revert TDP back to the old cached value.
+            SendPowerSourceProfileValuesToHelper();
 
             // Update profile display
             UpdateProfileDisplay();

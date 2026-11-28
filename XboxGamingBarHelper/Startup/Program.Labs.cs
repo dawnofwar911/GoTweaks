@@ -854,13 +854,76 @@ namespace XboxGamingBarHelper
         /// </summary>
         internal static void NotifyDockStateChanged()
         {
+            // Callers run on the Legion HID read thread (BatteryUpdated /
+            // GamepadModeRawUpdated) or the pipe thread. OnDockStateChanged ->
+            // ReapplyMode takes startLock and can StartLocked (HidHide cycle-port +
+            // USBIP AddDevice, seconds) or cycle the very device being read, so it must
+            // never run inline. Debounce: one battery frame can report dock and
+            // connection changes together, and a gamepad-mode readback arrives right
+            // after, so coalesce bursts into a single reconcile on a worker thread.
             try
             {
-                viiperEmulationManager?.OnDockStateChanged();
+                lock (dockStateDebounceLock)
+                {
+                    if (dockStateDebounceTimer == null)
+                    {
+                        dockStateDebounceTimer = new System.Threading.Timer(
+                            _ => RunDockStateReconcile(), null, DockStateDebounceMs, System.Threading.Timeout.Infinite);
+                    }
+                    else
+                    {
+                        dockStateDebounceTimer.Change(DockStateDebounceMs, System.Threading.Timeout.Infinite);
+                    }
+                }
             }
             catch (Exception ex)
             {
-                Logger.Warn($"Labs: viiperEmulationManager.OnDockStateChanged threw: {ex.Message}");
+                Logger.Warn($"Labs: NotifyDockStateChanged scheduling threw: {ex.Message}");
+            }
+        }
+
+        private const int DockStateDebounceMs = 300;
+        private static readonly object dockStateDebounceLock = new object();
+        private static System.Threading.Timer dockStateDebounceTimer;
+        private static int dockStateReconcileRunning; // 0/1, Interlocked
+        private static int dockStateReconcilePending; // 0/1, Interlocked
+
+        private static void RunDockStateReconcile()
+        {
+            // Never run two reconciles at once; if a notification lands while one is
+            // in progress, run exactly one more afterwards so the final state wins.
+            if (Interlocked.Exchange(ref dockStateReconcileRunning, 1) == 1)
+            {
+                Interlocked.Exchange(ref dockStateReconcilePending, 1);
+                return;
+            }
+
+            try
+            {
+                do
+                {
+                    Interlocked.Exchange(ref dockStateReconcilePending, 0);
+                    try
+                    {
+                        viiperEmulationManager?.OnDockStateChanged();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn($"Labs: viiperEmulationManager.OnDockStateChanged threw: {ex.Message}");
+                    }
+                }
+                while (Interlocked.CompareExchange(ref dockStateReconcilePending, 0, 0) == 1);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref dockStateReconcileRunning, 0);
+            }
+
+            // Close the window where a notification set Pending after the loop's last
+            // check but before Running was cleared: schedule one more pass.
+            if (Interlocked.CompareExchange(ref dockStateReconcilePending, 0, 0) == 1)
+            {
+                NotifyDockStateChanged();
             }
         }
 
@@ -1331,58 +1394,28 @@ namespace XboxGamingBarHelper
 
         /// <summary>
         /// Execute a command/executable with optional arguments.
+        /// Remap commands come from the user's settings (LocalState, user-writable) or from a
+        /// pipe client, so they are NEVER run with the helper's elevation: they go through the
+        /// shell as the non-elevated user ("start" semantics: quoted exe + args, documents,
+        /// shortcuts, PATH lookup; programs that need admin show their own UAC prompt).
+        /// If that isn't possible the command is not run at all.
         /// </summary>
         private static void ExecuteCommand(string commandPath)
         {
             try
             {
-                if (string.IsNullOrEmpty(commandPath))
+                if (string.IsNullOrWhiteSpace(commandPath))
                     return;
 
-                // Parse the command - first part is the executable, rest are arguments
-                string exe;
-                string args = "";
-
-                // Check if the path is quoted
-                if (commandPath.StartsWith("\""))
+                string command = commandPath.Trim();
+                if (Services.UnelevatedLauncher.ShellExecuteCommand(command))
                 {
-                    int endQuote = commandPath.IndexOf('"', 1);
-                    if (endQuote > 0)
-                    {
-                        exe = commandPath.Substring(1, endQuote - 1);
-                        if (endQuote + 1 < commandPath.Length)
-                            args = commandPath.Substring(endQuote + 1).Trim();
-                    }
-                    else
-                    {
-                        exe = commandPath;
-                    }
+                    Logger.Info($"Labs: Executed command (non-elevated): {command}");
                 }
                 else
                 {
-                    // Find the first space that's not inside the exe path
-                    int spaceIndex = commandPath.IndexOf(' ');
-                    if (spaceIndex > 0)
-                    {
-                        exe = commandPath.Substring(0, spaceIndex);
-                        args = commandPath.Substring(spaceIndex + 1).Trim();
-                    }
-                    else
-                    {
-                        exe = commandPath;
-                    }
+                    Logger.Warn($"Labs: Could not run command as the non-elevated user; not running it: {command}");
                 }
-
-                var startInfo = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = exe,
-                    Arguments = args,
-                    UseShellExecute = true,
-                    WindowStyle = System.Diagnostics.ProcessWindowStyle.Normal
-                };
-
-                System.Diagnostics.Process.Start(startInfo);
-                Logger.Info($"Labs: Executed command: {exe} {args}");
             }
             catch (Exception ex)
             {
@@ -1429,6 +1462,17 @@ namespace XboxGamingBarHelper
                     {
                         Logger.Info("Labs: Sent focus widget command via Named Pipe");
                         focusedViaPipe = true;
+
+                        // Post-hibernate zombie UWP widgets can still be connected to the pipe when
+                        // Legion R is pressed, acknowledge Labs_FocusWidget, and then immediately get
+                        // suspended/closed by Windows ~500ms later. If the pipe drops right after
+                        // sending focus, fall through to ms-gamebar:activate so a fresh widget spawns.
+                        await Task.Delay(800);
+                        if (!IsPipeConnected)
+                        {
+                            Logger.Info("Labs: Widget pipe disconnected right after focus command - activating fresh widget via protocol URI");
+                            focusedViaPipe = false;
+                        }
                     }
                     else
                     {
@@ -1440,21 +1484,26 @@ namespace XboxGamingBarHelper
                     Logger.Info("Labs: Pipe not connected (widget suspended or closed) - activating widget via protocol URI");
                 }
 
-                // If pipe was not connected or message delivery failed, activate the widget directly via protocol URI:
-                // ms-gamebarwidget:GamingWidget
+                // If pipe was not connected or message delivery failed, ask Game Bar to activate
+                // the widget. "ms-gamebarwidget:" is the scheme Game Bar uses to activate *us*;
+                // it is not registered with the shell, so launching it shows Windows' "You'll
+                // need a new app to open this link" prompt. The public Game Bar URI is
+                // ms-gamebar:activate/<PackageFamilyName>_<AppId>_<AppExtensionId>. Launch it as
+                // the non-elevated user: ms-gamebar: from the elevated helper was a no-op.
                 if (!focusedViaPipe)
                 {
                     try
                     {
-                        var psi = new System.Diagnostics.ProcessStartInfo
+                        const string widgetActivationUri =
+                            "ms-gamebar:activate/PlayandBuildCustom.10365195AA1EC_8edemd50ez3gg_App_GamingWidget";
+                        if (Services.UnelevatedLauncher.ShellOpen(widgetActivationUri))
                         {
-                            FileName = "explorer.exe",
-                            Arguments = "ms-gamebarwidget:GamingWidget",
-                            UseShellExecute = true,
-                            CreateNoWindow = true
-                        };
-                        System.Diagnostics.Process.Start(psi);
-                        Logger.Info("Labs: Activated ms-gamebarwidget:GamingWidget via protocol URI");
+                            Logger.Info($"Labs: Requested widget activation via {widgetActivationUri}");
+                        }
+                        else
+                        {
+                            Logger.Warn("Labs: Widget activation URI could not be launched");
+                        }
                     }
                     catch (Exception pEx)
                     {
