@@ -3354,18 +3354,18 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
                     {
                         LegionFanSensorTemp.UpdateTemp(fanSensorResult.Result.Value);
                     }
+                }
 
-                    // Also send CPU temp for reference (VRM temp with fallback to CPU temp)
-                    if (performanceManager?.VRMTemperature != null && performanceManager.VRMTemperature.Value > 0)
-                    {
-                        int vrmTemp = (int)performanceManager.VRMTemperature.Value;
-                        LegionCPUCurrentTemp.UpdateTemp(vrmTemp);
-                    }
-                    else if (performanceManager?.CPUTemperature != null)
-                    {
-                        int cpuTemp = (int)performanceManager.CPUTemperature.Value;
-                        LegionCPUCurrentTemp.UpdateTemp(cpuTemp);
-                    }
+                // CPU temp (VRM with fallback to CPU) is always pushed, like the RPM above: it
+                // costs no extra WMI read (PerformanceManager already has it), and pipe clients
+                // such as LegionDeck's home strip need it without the fan-curve panel open.
+                if (performanceManager?.VRMTemperature != null && performanceManager.VRMTemperature.Value > 0)
+                {
+                    LegionCPUCurrentTemp.UpdateTemp((int)performanceManager.VRMTemperature.Value);
+                }
+                else if (performanceManager?.CPUTemperature != null)
+                {
+                    LegionCPUCurrentTemp.UpdateTemp((int)performanceManager.CPUTemperature.Value);
                 }
             }
             catch (Exception ex)
