@@ -67,7 +67,7 @@ jobs:
           PFX_PASSWORD: ${{ secrets.GOTWEAKS_PFX_PASSWORD }}
         run: |
           $out = Join-Path $PWD 'out\AppPackages\'
-          $args = @(
+          $msb = @(
             'XboxGamingBarPackage\XboxGamingBarPackage.wapproj', '/restore', '/m', '/v:minimal',
             '/p:Configuration=Release', '/p:Platform=x64',
             '/p:AppxBundle=Always', '/p:AppxBundlePlatforms=x64',
@@ -75,8 +75,8 @@ jobs:
             '/p:GenerateAppxPackageOnBuild=true',
             "/p:AppxPackageDir=$out"
           )
-          if ($env:PFX_PASSWORD) { $args += "/p:PackageCertificatePassword=$env:PFX_PASSWORD" }
-          msbuild @args
+          if ($env:PFX_PASSWORD) { $msb += "/p:PackageCertificatePassword=$env:PFX_PASSWORD" }
+          msbuild @msb
           if ($LASTEXITCODE) { throw "msbuild failed" }
 
       - name: Collect assets
