@@ -633,7 +633,7 @@ namespace XboxGamingBar
                 using (var httpClient = new HttpClient())
                 {
                     httpClient.DefaultRequestHeaders.Add("User-Agent", "GoTweaks-UpdateChecker");
-                    var response = await httpClient.GetStringAsync("https://api.github.com/repos/corando98/GoTweaks/releases/latest");
+                    var response = await httpClient.GetStringAsync(Shared.Constants.UpdateConstants.LatestReleaseApi);
 
                     // Parse JSON response using Windows.Data.Json
                     var jsonObject = Windows.Data.Json.JsonObject.Parse(response);
@@ -816,7 +816,7 @@ namespace XboxGamingBar
                     using (var httpClient = new HttpClient())
                     {
                         httpClient.DefaultRequestHeaders.Add("User-Agent", "GoTweaks-UpdateChecker");
-                        var response = await httpClient.GetStringAsync("https://api.github.com/repos/corando98/GoTweaks/releases/latest");
+                        var response = await httpClient.GetStringAsync(Shared.Constants.UpdateConstants.LatestReleaseApi);
 
                         var jsonObject = Windows.Data.Json.JsonObject.Parse(response);
                         remoteVersion = jsonObject.GetNamedString("tag_name", "");

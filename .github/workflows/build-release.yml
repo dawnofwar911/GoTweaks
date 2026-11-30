@@ -1,0 +1,112 @@
+name: Build and release
+
+# PRs: build the signed package to prove it compiles (no release).
+# Push to the default branch (or a manual run): build, sign and publish release v<version>,
+# which the widget's and helper's update checks pick up.
+on:
+  pull_request:
+  push:
+    branches: [ "release/v0.3.98.0" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    env:
+      # Versions from CI start at 0.3.3000 so they always sort above local Visual Studio builds.
+      VERSION_BASE: 3000
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - uses: microsoft/setup-msbuild@v2
+      - uses: NuGet/setup-nuget@v2
+
+      - name: Set version
+        id: ver
+        shell: pwsh
+        run: |
+          $manifestPath = 'XboxGamingBarPackage\Package.appxmanifest'
+          [xml]$m = Get-Content $manifestPath
+          $parts = $m.Package.Identity.Version.Split('.')
+          $parts[2] = [int]$env:VERSION_BASE + [int]$env:GITHUB_RUN_NUMBER
+          $parts[3] = 0
+          $v = $parts -join '.'
+          $m.Package.Identity.Version = $v
+          $m.Save((Resolve-Path $manifestPath))
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Version $v"
+
+      - name: Signing certificate
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.GOTWEAKS_PFX_BASE64 }}
+        run: |
+          if (-not $env:PFX_BASE64) { throw "Repo secret GOTWEAKS_PFX_BASE64 is missing." }
+          $pfx = Join-Path $PWD 'XboxGamingBarPackage\XboxGamingBarPackage_TemporaryKey.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64.Trim()))
+          Write-Host "Certificate written ($((Get-Item $pfx).Length) bytes)"
+
+      - name: Restore
+        shell: pwsh
+        run: |
+          nuget restore XboxGamingBarHelper\packages.config -PackagesDirectory packages
+          if ($LASTEXITCODE) { throw "nuget restore failed" }
+
+      - name: Build package
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.GOTWEAKS_PFX_PASSWORD }}
+        run: |
+          $out = Join-Path $PWD 'out\AppPackages\'
+          $msb = @(
+            'XboxGamingBarPackage\XboxGamingBarPackage.wapproj', '/restore', '/m', '/v:minimal',
+            '/p:Configuration=Release', '/p:Platform=x64',
+            '/p:AppxBundle=Always', '/p:AppxBundlePlatforms=x64',
+            '/p:UapAppxPackageBuildMode=SideloadOnly',
+            '/p:GenerateAppxPackageOnBuild=true',
+            "/p:AppxPackageDir=$out"
+          )
+          if ($env:PFX_PASSWORD) { $msb += "/p:PackageCertificatePassword=$env:PFX_PASSWORD" }
+          msbuild @msb
+          if ($LASTEXITCODE) { throw "msbuild failed" }
+
+      - name: Collect assets
+        id: assets
+        shell: pwsh
+        run: |
+          $folder = Get-ChildItem out\AppPackages -Directory | Where-Object Name -like 'XboxGamingBarPackage_*_Test' | Select-Object -First 1
+          if (-not $folder) { Get-ChildItem out -Recurse | Select-Object -First 50 FullName; throw "No package folder" }
+          $bundle = Get-ChildItem $folder.FullName -Filter *.msixbundle | Select-Object -First 1
+          if (-not $bundle) { throw "No .msixbundle in $($folder.FullName)" }
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path (Join-Path $folder.FullName '*') -DestinationPath "dist\$($folder.Name).zip"
+          Copy-Item $bundle.FullName dist\
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GoTweaks-${{ steps.ver.outputs.version }}
+          path: dist\*
+
+      - name: Publish release
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $tag = "v$env:VERSION"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "$tag already exists, skipping"; exit 0 }
+          $notes = "GoTweaks $env:VERSION (dawnofwar911 fork), built from $($env:GITHUB_SHA.Substring(0,7))."
+          gh release create $tag (Get-ChildItem dist\* | ForEach-Object FullName) --title "GoTweaks $env:VERSION" --notes $notes --target $env:GITHUB_SHA
+          if ($LASTEXITCODE) { throw "gh release create failed" }
