@@ -1540,10 +1540,8 @@ namespace XboxGamingBar
                     if (LegionBrightnessValue != null)
                         LegionBrightnessValue.Text = $"{profile.LightBrightness}%";
                 }
-                if (LegionPowerLightToggle != null)
-                {
-                    LegionPowerLightToggle.IsOn = profile.PowerLight;
-                }
+                // Power light is device-wide and owned by the helper (synced from it), so a
+                // controller profile no longer sets it.
 
                 Logger.Info($"Applied controller profile: Y1={FormatButtonMapping(profile.ButtonY1)}, Y2={FormatButtonMapping(profile.ButtonY2)}, Y3={FormatButtonMapping(profile.ButtonY3)}, M1={FormatButtonMapping(profile.ButtonM1)}, M2={FormatButtonMapping(profile.ButtonM2)}, M3={FormatButtonMapping(profile.ButtonM3)}, Nintendo={profile.NintendoLayout}, Vib={profile.VibrationLevel}, VibMode={profile.VibrationMode}, GyroTarget={profile.GyroTarget}, LDZ={profile.LeftStickDeadzone}, RDZ={profile.RightStickDeadzone}, GamepadMappings={profile.GamepadButtonMappings?.Count ?? 0}, DesktopControls={profile.DesktopControlsEnabled}, LightMode={profile.LightMode}");
 
@@ -1963,11 +1961,10 @@ namespace XboxGamingBar
                 if (force) legionLightBrightness?.ForceSetValue(profile.LightBrightness);
                 else legionLightBrightness?.SetValue(profile.LightBrightness);
 
-                // Send power light
-                if (force) legionPowerLight?.ForceSetValue(profile.PowerLight);
-                else legionPowerLight?.SetValue(profile.PowerLight);
+                // Power light is not sent from profiles: the helper owns it (reads the LED at
+                // start-up and persists the user's toggle), so a stale profile value can't turn it back on.
 
-                Logger.Info($"Sent lighting to helper: Mode={profile.LightMode}, Color=#{colorHex}, Speed={profile.LightSpeed}, Brightness={profile.LightBrightness}, PowerLight={profile.PowerLight}");
+                Logger.Info($"Sent lighting to helper: Mode={profile.LightMode}, Color=#{colorHex}, Speed={profile.LightSpeed}, Brightness={profile.LightBrightness}");
             }
             catch (Exception ex)
             {
