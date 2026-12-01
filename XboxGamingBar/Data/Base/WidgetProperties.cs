@@ -116,8 +116,11 @@ namespace XboxGamingBar.Data
             Function.LegionLightMode,
             Function.LegionLightColor,
             Function.LegionLightBrightness,
-            Function.LegionLightSpeed,
-            Function.LegionPowerLight
+            Function.LegionLightSpeed
+            // LegionPowerLight is NOT here: the helper reads the real LED state over WMI at start-up
+            // (reliable on the Go 2) and persists it, so the widget takes it from the helper. Loading
+            // it from the controller profile left the tile On after a restart while the LED was off
+            // (Alex, 1 Dec 2026).
         };
 
         // Set to true during initial startup to skip widget-owned property sync (widget loaded from profiles/settings)
