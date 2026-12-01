@@ -63,6 +63,7 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
         // Internal-convention light mode (0=Off,1=Solid,2=Pulse,3=Dynamic,4=Spiral) captured from the
         // b0:01 readback so a restore reflects the real hardware mode (including Off) instead of default Solid.
         private int _hwLightMode = -1;
+        private bool _lightModeReconciled;
 
         /// <summary>
         /// Gets the current performance mode (Quiet=1, Balanced=2, Performance=3, Custom=255).
@@ -356,6 +357,14 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
                 Logger.Info($"LegionTouchpadEnabled loaded from settings: {touchpadEnabled}");
             }
 
+            // Light mode: same problem as the power light. Start from the last mode we wrote (the
+            // first b0:01 readback then reconciles against the real hardware state).
+            if (Settings.LocalSettingsHelper.TryGetValue<int>("LegionLightMode", out int savedLightMode) && savedLightMode >= 0 && savedLightMode <= 4)
+            {
+                lightMode = savedLightMode;
+                Logger.Info($"LegionLightMode loaded from settings: {lightMode}");
+            }
+
             // Initialize properties (pass this as manager)
             LegionGoDetected = new LegionGoDetectedProperty(isLegionGoDetected, this);
             LegionTouchpadEnabled = new LegionTouchpadEnabledProperty(touchpadEnabled, this);
@@ -481,6 +490,25 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
 
             LegionGyroEnabled = new LegionGyroEnabledProperty(gyroEnabled, this);
             LegionVibration = new LegionVibrationProperty(vibrationLevel, this);
+            // Power light: the LED state lives in firmware and survives restarts, but the helper
+            // used to start from a hardcoded "on", so the Quick Settings tile showed On after a
+            // restart even when the light was off. Read the real state; fall back to the last value
+            // we successfully wrote.
+            try
+            {
+                var pl = wmiService?.GetPowerLight();
+                if (pl.HasValue && pl.Value.Success && pl.Value.Result.HasValue)
+                {
+                    powerLightEnabled = pl.Value.Result.Value;
+                    Logger.Info($"Power light state read at startup: {pl.Value.Message}");
+                }
+                else if (Settings.LocalSettingsHelper.TryGetValue<bool>("LegionPowerLight", out bool savedPowerLight))
+                {
+                    powerLightEnabled = savedPowerLight;
+                    Logger.Info($"Power light read failed ({pl?.Message}); using saved value {savedPowerLight}");
+                }
+            }
+            catch (Exception ex) { Logger.Warn($"Power light startup read threw: {ex.Message}"); }
             LegionPowerLight = new LegionPowerLightProperty(powerLightEnabled, this);
 
             // Battery charge limit: read the current EC/WMI state at startup. On some Legion
@@ -1087,6 +1115,7 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
                     if (success)
                     {
                         lightMode = mode;
+                        PersistLightMode(mode);
                         Logger.Info($"Light mode set to {mode} (Go S controller)");
                     }
                     else
@@ -1110,6 +1139,7 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
                         if (success)
                         {
                             lightMode = mode;
+                            PersistLightMode(mode);
                             Logger.Info("Light mode set to Off (SetRgbEnabled false on both controllers)");
                         }
                         else
@@ -1131,6 +1161,7 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
                         if (success)
                         {
                             lightMode = mode;
+                            PersistLightMode(mode);
 
                             // Make the slot we just wrote (3) the firmware's ACTIVE profile.
                             // SetRgbProfile applies the values live but does not change which
@@ -2927,6 +2958,12 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
             }
         }
 
+        private static void PersistLightMode(int mode)
+        {
+            try { Settings.LocalSettingsHelper.SetValue("LegionLightMode", mode); }
+            catch (Exception ex) { Logger.Debug($"Failed to persist LegionLightMode: {ex.Message}"); }
+        }
+
         public bool SetPowerLight(bool enabled, out string failureReason)
         {
             failureReason = null;
@@ -2943,6 +2980,8 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
                 if (result.Success)
                 {
                     powerLightEnabled = enabled;
+                    try { Settings.LocalSettingsHelper.SetValue("LegionPowerLight", enabled); }
+                    catch (Exception persistEx) { Logger.Debug($"Failed to persist LegionPowerLight: {persistEx.Message}"); }
                     Logger.Info($"Power light {(enabled ? "enabled" : "disabled")}");
                     return true;
                 }

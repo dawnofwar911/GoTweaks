@@ -245,14 +245,32 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
         public bool LastApplySucceeded { get; private set; } = true;
         public string LastApplyFailureReason { get; private set; }
 
+        /// <summary>Set by the hardware readback reconcile: update the widget without writing back to the controller.</summary>
+        internal bool SuppressHardwareApply { get; set; }
+
         public LegionLightModeProperty(int initialValue, LegionManager inManager) : base(initialValue, null, Function.LegionLightMode, inManager)
         {
             _initialValue = initialValue;
         }
 
+        public void SetValueAndSync(int value)
+        {
+            SetValue((object)value);
+            SyncToRemote();
+        }
+
         protected override void NotifyPropertyChanged(string propertyName = "")
         {
             base.NotifyPropertyChanged(propertyName);
+
+            if (SuppressHardwareApply)
+            {
+                // The readback is the hardware state; treat it as the new baseline.
+                _initialValue = Value;
+                LastApplySucceeded = true;
+                LastApplyFailureReason = null;
+                return;
+            }
 
             // Only apply to device if user has explicitly changed the value
             if (!_hasUserModified)

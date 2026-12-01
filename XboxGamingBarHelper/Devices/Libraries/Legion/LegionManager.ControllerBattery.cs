@@ -231,6 +231,24 @@ namespace XboxGamingBarHelper.Devices.Libraries.Legion
                     : 1;
                 _lightStateKnown = true;
 
+                // First readback after a restart: the widget's Light Mode tile shows whatever the
+                // helper started with, which could differ from the stick lights' real mode. Push the
+                // hardware mode once (no write back to the controller). Only once, because during a
+                // reactive effect later readbacks don't reflect the user's chosen static mode.
+                if (!_lightModeReconciled && LegionLightMode != null)
+                {
+                    _lightModeReconciled = true;
+                    if (LegionLightMode.Value != _hwLightMode)
+                    {
+                        Logger.Info($"LegionLightMode hardware reconcile: property={LegionLightMode.Value} -> readback={_hwLightMode}");
+                        lightMode = _hwLightMode;
+                        PersistLightMode(_hwLightMode);
+                        LegionLightMode.SuppressHardwareApply = true;
+                        try { LegionLightMode.SetValueAndSync(_hwLightMode); }
+                        finally { LegionLightMode.SuppressHardwareApply = false; }
+                    }
+                }
+
                 // Stable; demoted to Debug. The b0:01 service emits one event per
                 // data slot, which on Legion Go 2 fired ~5x per 5s polling cycle
                 // and dominated user logs. Re-promote to Info during triage if
