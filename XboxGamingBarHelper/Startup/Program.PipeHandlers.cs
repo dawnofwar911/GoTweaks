@@ -58,6 +58,13 @@ namespace XboxGamingBarHelper
                 var pipeMsg = Shared.IPC.PipeMessage.FromJson(e.Message);
                 Logger.Info($"Helper received pipe message: {pipeMsg}");
 
+                if (pipeMsg.Command == Shared.Enums.Command.Set
+                    && pipeMsg.Function == Shared.Enums.Function.Foreground
+                    && string.Equals(pipeMsg.Content, "True", StringComparison.OrdinalIgnoreCase))
+                {
+                    System.Threading.Interlocked.Exchange(ref _lastWidgetForegroundTrueTicks, DateTime.UtcNow.Ticks);
+                }
+
                 // Convert to ValueSet for compatibility with existing handlers
                 var valueSet = pipeMsg.ToValueSet();
 

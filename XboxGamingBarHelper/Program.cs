@@ -991,6 +991,8 @@ namespace XboxGamingBarHelper
                 pipeServer.Connected += (s, e) =>
                 {
                     Logger.Info("Widget connected via Named Pipe");
+                    try { TryCompletePendingFocusOnConnect(); }
+                    catch (Exception ex) { Logger.Warn($"Failed to complete pending focus on connect: {ex.Message}"); }
                     // Snapshot every saved per-mode fan curve + unlock state so the
                     // widget can populate its cache and let the user edit any mode
                     // without changing the running power mode.

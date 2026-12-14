@@ -1427,6 +1427,51 @@ namespace XboxGamingBarHelper
         /// Focus GoTweaks widget by opening Game Bar and sending activation command to widget.
         /// Win+G is required to open Game Bar before widget can be activated.
         /// </summary>
+        private static long _lastWidgetForegroundTrueTicks = 0;
+        private static long _pendingFocusAfterConnectTicks = 0;
+        private const int FocusPipeConfirmTimeoutMs = 2000;
+        private const int FocusPipePollIntervalMs = 100;
+        private const int PendingFocusConnectTtlSeconds = 15;
+
+        internal static void TryCompletePendingFocusOnConnect()
+        {
+            long pendingTicks = System.Threading.Interlocked.Read(ref _pendingFocusAfterConnectTicks);
+            if (pendingTicks == 0) return;
+            if ((DateTime.UtcNow.Ticks - pendingTicks) > TimeSpan.FromSeconds(PendingFocusConnectTtlSeconds).Ticks)
+            {
+                System.Threading.Interlocked.CompareExchange(ref _pendingFocusAfterConnectTicks, 0, pendingTicks);
+                return;
+            }
+            if (System.Threading.Interlocked.CompareExchange(ref _pendingFocusAfterConnectTicks, 0, pendingTicks) != pendingTicks)
+                return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    // Wait for the freshly cold-started widget to register its pipe handler
+                    // and finish initial batch sync, then explicitly activate it so it doesn't
+                    // remain hidden (Visible=False) after ms-gamebar:activate.
+                    await Task.Delay(700);
+                    if (!IsPipeConnected) return;
+
+                    var pipeMsg = new Shared.IPC.PipeMessage
+                    {
+                        Command = Shared.Enums.Command.Set,
+                        Function = Shared.Enums.Function.Labs_FocusWidget
+                    };
+                    if (SendPipeMessage(pipeMsg))
+                    {
+                        Logger.Info("Labs: Sent follow-up focus command to freshly connected widget");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"Labs: Follow-up focus after connect failed: {ex.Message}");
+                }
+            });
+        }
+
         private static async void FocusGoTweaksWidget()
         {
             try
@@ -1442,17 +1487,19 @@ namespace XboxGamingBarHelper
 
                 // (Beta sidebar overlay removed — Game Bar is the only overlay UI.)
 
-                // Open Game Bar (required for widget activation)
-                SendKeyboardShortcutViaInputInjector("Win+G");
-                Logger.Info("Labs: Sent Win+G to open Game Bar");
-
-                // Delay to ensure Game Bar is fully open and widget is ready
-                await Task.Delay(200);
-
                 // Send focus command to widget via Named Pipes (works when running elevated)
                 bool focusedViaPipe = false;
                 if (IsPipeConnected)
                 {
+                    long focusStartTicks = DateTime.UtcNow.Ticks;
+
+                    // Open Game Bar (required for widget activation)
+                    SendKeyboardShortcutViaInputInjector("Win+G");
+                    Logger.Info("Labs: Sent Win+G to open Game Bar");
+
+                    // Delay to ensure Game Bar is fully open and widget is ready
+                    await Task.Delay(200);
+
                     var pipeMsg = new Shared.IPC.PipeMessage
                     {
                         Command = Shared.Enums.Command.Set,
@@ -1461,17 +1508,30 @@ namespace XboxGamingBarHelper
                     if (SendPipeMessage(pipeMsg))
                     {
                         Logger.Info("Labs: Sent focus widget command via Named Pipe");
-                        focusedViaPipe = true;
 
-                        // Post-hibernate zombie UWP widgets can still be connected to the pipe when
-                        // Legion R is pressed, acknowledge Labs_FocusWidget, and then immediately get
-                        // suspended/closed by Windows ~500ms later. If the pipe drops right after
-                        // sending focus, fall through to ms-gamebar:activate so a fresh widget spawns.
-                        await Task.Delay(800);
-                        if (!IsPipeConnected)
+                        // Wait for either the widget to confirm Foreground=True (healthy widget, ~40ms)
+                        // or the pipe to drop (post-hibernate zombie widget killed by Windows ~1.2s later).
+                        int elapsedMs = 0;
+                        while (elapsedMs < FocusPipeConfirmTimeoutMs)
                         {
-                            Logger.Info("Labs: Widget pipe disconnected right after focus command - activating fresh widget via protocol URI");
-                            focusedViaPipe = false;
+                            if (System.Threading.Interlocked.Read(ref _lastWidgetForegroundTrueTicks) >= focusStartTicks)
+                            {
+                                focusedViaPipe = true;
+                                break;
+                            }
+                            if (!IsPipeConnected)
+                            {
+                                Logger.Info("Labs: Widget pipe disconnected after focus command - activating fresh widget via protocol URI");
+                                focusedViaPipe = false;
+                                break;
+                            }
+                            await Task.Delay(FocusPipePollIntervalMs);
+                            elapsedMs += FocusPipePollIntervalMs;
+                        }
+
+                        if (!focusedViaPipe && IsPipeConnected)
+                        {
+                            Logger.Info($"Labs: Widget did not confirm foreground within {FocusPipeConfirmTimeoutMs}ms - activating via protocol URI");
                         }
                     }
                     else
@@ -1484,8 +1544,8 @@ namespace XboxGamingBarHelper
                     Logger.Info("Labs: Pipe not connected (widget suspended or closed) - activating widget via protocol URI");
                 }
 
-                // If pipe was not connected or message delivery failed, ask Game Bar to activate
-                // the widget. "ms-gamebarwidget:" is the scheme Game Bar uses to activate *us*;
+                // If pipe was not connected, zombie died, or widget did not confirm foreground, ask Game Bar
+                // to activate the widget. "ms-gamebarwidget:" is the scheme Game Bar uses to activate *us*;
                 // it is not registered with the shell, so launching it shows Windows' "You'll
                 // need a new app to open this link" prompt. The public Game Bar URI is
                 // ms-gamebar:activate/<PackageFamilyName>_<AppId>_<AppExtensionId>. Launch it as
@@ -1494,6 +1554,7 @@ namespace XboxGamingBarHelper
                 {
                     try
                     {
+                        System.Threading.Interlocked.Exchange(ref _pendingFocusAfterConnectTicks, DateTime.UtcNow.Ticks);
                         const string widgetActivationUri =
                             "ms-gamebar:activate/PlayandBuildCustom.10365195AA1EC_8edemd50ez3gg_App_GamingWidget";
                         if (Services.UnelevatedLauncher.ShellOpen(widgetActivationUri))
@@ -1502,11 +1563,13 @@ namespace XboxGamingBarHelper
                         }
                         else
                         {
+                            System.Threading.Interlocked.Exchange(ref _pendingFocusAfterConnectTicks, 0);
                             Logger.Warn("Labs: Widget activation URI could not be launched");
                         }
                     }
                     catch (Exception pEx)
                     {
+                        System.Threading.Interlocked.Exchange(ref _pendingFocusAfterConnectTicks, 0);
                         Logger.Error($"Labs: Failed to launch widget via protocol URI: {pEx.Message}");
                     }
                 }
