@@ -50,6 +50,7 @@ namespace XboxGamingBarHelper.PresentMon
         private readonly string _exePath;
         private readonly PresentMonMetrics _metrics;
         private readonly object _gate = new object();
+        private readonly object _lifecycleLock = new object();
 
         private Process _process;
         private int _targetPid;
@@ -93,36 +94,92 @@ namespace XboxGamingBarHelper.PresentMon
         public void Start(int processId, string processExeName)
         {
             if (processId <= 0) return;
-            lock (_gate)
+            lock (_lifecycleLock)
             {
-                if (_disposed) return;
-                if (_active && _targetPid == processId) return;
-                StopUnlocked("game change");
-                _targetPid = processId;
-                _targetExe = processExeName ?? processId.ToString();
-                _active = true;
-                _restartCount = 0;
-                _linesParsed = 0;
-                _heartbeatLastLines = 0;
-                _applicationRows = 0;
-                _afmfRows = 0;
-                _repeatedRows = 0;
-                _lsfgPid = 0;
-                ResetColumns();
-                _metrics.Reset();
-                SpawnUnlocked();
+                Process oldProc;
+                bool hadSession;
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    if (_active && _targetPid == processId) return;
+                    DetachForStopUnlocked(out oldProc, out hadSession);
+                }
+                if (oldProc != null || hadSession)
+                {
+                    TerminateAndDisposeProcess(oldProc, "game change", cleanupEtw: true);
+                }
+
+                string exeName = processExeName ?? processId.ToString();
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    _targetPid = processId;
+                    _targetExe = exeName;
+                    _active = true;
+                    _restartCount = 0;
+                    _linesParsed = 0;
+                    _heartbeatLastLines = 0;
+                    _applicationRows = 0;
+                    _afmfRows = 0;
+                    _repeatedRows = 0;
+                    _lsfgPid = 0;
+                    ResetColumns();
+                    _metrics.Reset();
+                }
+
+                Process spawned = SpawnProcess(processId, exeName, 0);
+                if (spawned == null)
+                {
+                    lock (_gate)
+                    {
+                        _active = false;
+                    }
+                    return;
+                }
+
+                bool aborted = false;
+                lock (_gate)
+                {
+                    if (_disposed || !_active || _targetPid != processId)
+                    {
+                        aborted = true;
+                    }
+                    else
+                    {
+                        _process = spawned;
+                        _flushTimer = new Timer(_ => { try { _metrics.FlushPerSecond(); } catch { } }, null, 1000, 1000);
+                        _heartbeatTimer = new Timer(_ => OnHeartbeat(), null, 5000, 5000);
+                    }
+                }
+
+                if (aborted)
+                {
+                    TerminateAndDisposeProcess(spawned, "start aborted", cleanupEtw: true);
+                    return;
+                }
+
+                try { spawned.EnableRaisingEvents = true; } catch { }
             }
         }
 
         public void Stop(string reason)
         {
-            lock (_gate) StopUnlocked(reason);
+            lock (_lifecycleLock)
+            {
+                Process oldProc;
+                bool hadSession;
+                lock (_gate)
+                {
+                    DetachForStopUnlocked(out oldProc, out hadSession);
+                }
+                TerminateAndDisposeProcess(oldProc, reason, cleanupEtw: hadSession);
+            }
         }
 
-        private void StopUnlocked(string reason)
+        private void DetachForStopUnlocked(out Process oldProcess, out bool hadActiveSession)
         {
+            hadActiveSession = _active || _process != null;
             _active = false;
-            int pid = _targetPid;
             _targetPid = 0;
             _targetExe = null;
             try { _flushTimer?.Dispose(); } catch { }
@@ -130,29 +187,42 @@ namespace XboxGamingBarHelper.PresentMon
             try { _heartbeatTimer?.Dispose(); } catch { }
             _heartbeatTimer = null;
 
-            if (_process != null)
-            {
-                try
-                {
-                    if (!_process.HasExited)
-                    {
-                        Logger.Info($"PresentMonRunner: stopping subprocess (reason={reason})");
-                        try { _process.Kill(); } catch { }
-                    }
-                    _process.Dispose();
-                }
-                catch (Exception ex) { Logger.Debug($"PresentMonRunner: stop exception: {ex.Message}"); }
-                _process = null;
-            }
-
-            // PresentMon.Kill() does not release its ETW session; if we don't
-            // stop the leftover session ourselves, the next spawn hangs silently
-            // on provider enable. Cheap, no-op when there's nothing to clean.
-            try { Program.CleanupOrphanEtwSessions(); }
-            catch (Exception ex) { Logger.Debug($"PresentMonRunner: post-stop ETW cleanup threw {ex.Message}"); }
+            oldProcess = _process;
+            _process = null;
 
             ResetColumns();
             _metrics.Reset();
+        }
+
+        private static void TerminateAndDisposeProcess(Process proc, string reason, bool cleanupEtw)
+        {
+            if (proc != null)
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        Logger.Info($"PresentMonRunner: stopping subprocess (reason={reason})");
+                        try { proc.Kill(); } catch { }
+                    }
+                }
+                catch (Exception ex) { Logger.Debug($"PresentMonRunner: stop exception: {ex.Message}"); }
+
+                try
+                {
+                    proc.Dispose();
+                }
+                catch (Exception ex) { Logger.Debug($"PresentMonRunner: dispose exception: {ex.Message}"); }
+            }
+
+            if (cleanupEtw)
+            {
+                // PresentMon.Kill() does not release its ETW session; if we don't
+                // stop the leftover session ourselves, the next spawn hangs silently
+                // on provider enable. Cheap, no-op when there's nothing to clean.
+                try { Program.CleanupOrphanEtwSessions(); }
+                catch (Exception ex) { Logger.Debug($"PresentMonRunner: post-stop ETW cleanup threw {ex.Message}"); }
+            }
         }
 
         private void ResetColumns()
@@ -162,19 +232,19 @@ namespace XboxGamingBarHelper.PresentMon
             _headerLogged = false;
         }
 
-        private void SpawnUnlocked()
+        private Process SpawnProcess(int targetPid, string targetExe, int restartCount)
         {
+            Process p = null;
             try
             {
                 if (!File.Exists(_exePath))
                 {
                     Logger.Warn($"PresentMonRunner: binary not found at {_exePath}; integration off");
-                    _active = false;
-                    return;
+                    return null;
                 }
 
                 long ticks = DateTime.UtcNow.Ticks % 1000000;
-                string sessionName = $"GoTweaks_PMon_{_targetPid}_{ticks}";
+                string sessionName = $"GoTweaks_PMon_{targetPid}_{ticks}";
 
                 // LSFG detection at spawn time. If running, capture both the
                 // game and LSFG via --process_name (repeatable). Otherwise
@@ -185,14 +255,14 @@ namespace XboxGamingBarHelper.PresentMon
                 _lsfgPid = lsfgPid;
 
                 string targetClause;
-                if (lsfgPid > 0 && !string.IsNullOrEmpty(_targetExe))
+                if (lsfgPid > 0 && !string.IsNullOrEmpty(targetExe))
                 {
-                    targetClause = $"--process_name {_targetExe} --process_name {lsfgExe}";
-                    Logger.Info($"PresentMonRunner: LSFG detected (pid={lsfgPid}, exe='{lsfgExe}'); capturing both '{_targetExe}' and '{lsfgExe}' via --process_name");
+                    targetClause = $"--process_name {targetExe} --process_name {lsfgExe}";
+                    Logger.Info($"PresentMonRunner: LSFG detected (pid={lsfgPid}, exe='{lsfgExe}'); capturing both '{targetExe}' and '{lsfgExe}' via --process_name");
                 }
                 else
                 {
-                    targetClause = $"--process_id {_targetPid}";
+                    targetClause = $"--process_id {targetPid}";
                 }
 
                 var args =
@@ -204,7 +274,7 @@ namespace XboxGamingBarHelper.PresentMon
                     "--terminate_on_proc_exit " +
                     targetClause;
 
-                Logger.Info($"PresentMonRunner: spawning for '{_targetExe}' (pid={_targetPid}), restart#{_restartCount}, session={sessionName}");
+                Logger.Info($"PresentMonRunner: spawning for '{targetExe}' (pid={targetPid}), restart#{restartCount}, session={sessionName}");
 
                 var psi = new ProcessStartInfo
                 {
@@ -215,26 +285,28 @@ namespace XboxGamingBarHelper.PresentMon
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                 };
-                var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                p = new Process { StartInfo = psi, EnableRaisingEvents = false };
                 p.OutputDataReceived += OnStdoutLine;
                 p.ErrorDataReceived += OnStderrLine;
                 p.Exited += OnProcessExited;
                 if (!p.Start())
                 {
                     Logger.Warn("PresentMonRunner: Process.Start returned false");
-                    _active = false;
-                    return;
+                    try { p.Dispose(); } catch { }
+                    return null;
                 }
                 p.BeginOutputReadLine();
                 p.BeginErrorReadLine();
-                _process = p;
-                _flushTimer = new Timer(_ => { try { _metrics.FlushPerSecond(); } catch { } }, null, 1000, 1000);
-                _heartbeatTimer = new Timer(_ => OnHeartbeat(), null, 5000, 5000);
+                return p;
             }
             catch (Exception ex)
             {
                 Logger.Warn($"PresentMonRunner: spawn failed: {ex.GetType().Name}: {ex.Message}");
-                _active = false;
+                if (p != null)
+                {
+                    try { p.Dispose(); } catch { }
+                }
+                return null;
             }
         }
 
@@ -365,20 +437,30 @@ namespace XboxGamingBarHelper.PresentMon
                 // If our target pid is no longer alive but a process with the
                 // same exe name IS alive, stop the stale child and respawn
                 // against the new pid.
-                if (delta == 0 && _active && _targetPid > 0)
+                bool active;
+                int targetPid;
+                string targetExe;
+                lock (_gate)
                 {
-                    if (!IsProcessAlive(_targetPid))
+                    active = _active;
+                    targetPid = _targetPid;
+                    targetExe = _targetExe;
+                }
+
+                if (delta == 0 && active && targetPid > 0)
+                {
+                    if (!IsProcessAlive(targetPid))
                     {
-                        int replacementPid = FindProcessByName(_targetExe);
-                        if (replacementPid > 0 && replacementPid != _targetPid)
+                        int replacementPid = FindProcessByName(targetExe);
+                        if (replacementPid > 0 && replacementPid != targetPid)
                         {
-                            Logger.Info($"PresentMonRunner: target pid {_targetPid} died, found replacement pid {replacementPid} for '{_targetExe}'; restarting");
-                            Start(replacementPid, _targetExe);
+                            Logger.Info($"PresentMonRunner: target pid {targetPid} died, found replacement pid {replacementPid} for '{targetExe}'; restarting");
+                            Start(replacementPid, targetExe);
                             return;
                         }
                         else
                         {
-                            Logger.Info($"PresentMonRunner: target pid {_targetPid} died and no replacement '{_targetExe}' found; stopping");
+                            Logger.Info($"PresentMonRunner: target pid {targetPid} died and no replacement '{targetExe}' found; stopping");
                             Stop("target pid died");
                             return;
                         }
@@ -391,7 +473,7 @@ namespace XboxGamingBarHelper.PresentMon
                 // shape is wrong — either missing LSFG presents entirely, or
                 // wasting a --process_name slot on a dead process. Respawn so
                 // the next args reflect current reality.
-                if (_active && _targetPid > 0)
+                if (active && targetPid > 0)
                 {
                     int currentLsfg = FindLosslessScalingPid(out _);
                     bool spawnedWithLsfg = _lsfgPid > 0;
@@ -399,10 +481,8 @@ namespace XboxGamingBarHelper.PresentMon
                     if (spawnedWithLsfg != nowHasLsfg)
                     {
                         Logger.Info($"PresentMonRunner: LSFG state changed (spawnedWith={spawnedWithLsfg}, now={nowHasLsfg}); respawning");
-                        int pidToRestart = _targetPid;
-                        string exeToRestart = _targetExe;
                         Stop("LSFG state change");
-                        Start(pidToRestart, exeToRestart);
+                        Start(targetPid, targetExe);
                     }
                 }
             }
@@ -495,12 +575,17 @@ namespace XboxGamingBarHelper.PresentMon
 
         private void OnProcessExited(object sender, EventArgs e)
         {
+            var exitedProc = sender as Process;
             int exitCode = -1;
-            try { exitCode = _process?.ExitCode ?? -1; } catch { }
+            try { if (exitedProc != null) exitCode = exitedProc.ExitCode; } catch { }
             Logger.Info($"PresentMonRunner: subprocess exited (exitCode={exitCode}, linesParsed={Interlocked.Read(ref _linesParsed)})");
+
+            int expectedPid;
+            string expectedExe;
+            int restartCount;
             lock (_gate)
             {
-                if (!_active || _disposed) return;
+                if (!_active || _disposed || !ReferenceEquals(exitedProc, _process)) return;
                 if (_restartCount >= 2)
                 {
                     Logger.Warn("PresentMonRunner: hit restart cap, will not respawn");
@@ -508,28 +593,81 @@ namespace XboxGamingBarHelper.PresentMon
                     return;
                 }
                 _restartCount++;
-                Timer t = null;
-                t = new Timer(_ =>
+                expectedPid = _targetPid;
+                expectedExe = _targetExe;
+                restartCount = _restartCount;
+            }
+
+            Timer t = null;
+            t = new Timer(_ =>
+            {
+                try { t.Dispose(); } catch { }
+                lock (_lifecycleLock)
                 {
-                    try { t.Dispose(); } catch { }
+                    Process oldProc;
                     lock (_gate)
                     {
-                        if (!_active || _disposed) return;
-                        try { _process?.Dispose(); } catch { }
+                        if (!_active || _disposed || !ReferenceEquals(_process, exitedProc) || _targetPid != expectedPid) return;
+                        oldProc = _process;
                         _process = null;
+                        try { _flushTimer?.Dispose(); } catch { }
+                        _flushTimer = null;
+                        try { _heartbeatTimer?.Dispose(); } catch { }
+                        _heartbeatTimer = null;
                         ResetColumns();
-                        SpawnUnlocked();
                     }
-                }, null, 2000, Timeout.Infinite);
-            }
+
+                    TerminateAndDisposeProcess(oldProc, "respawn", cleanupEtw: true);
+
+                    Process respawned = SpawnProcess(expectedPid, expectedExe, restartCount);
+                    if (respawned == null)
+                    {
+                        lock (_gate)
+                        {
+                            _active = false;
+                        }
+                        return;
+                    }
+
+                    bool aborted = false;
+                    lock (_gate)
+                    {
+                        if (!_active || _disposed || _targetPid != expectedPid)
+                        {
+                            aborted = true;
+                        }
+                        else
+                        {
+                            _process = respawned;
+                            _flushTimer = new Timer(_2 => { try { _metrics.FlushPerSecond(); } catch { } }, null, 1000, 1000);
+                            _heartbeatTimer = new Timer(_2 => OnHeartbeat(), null, 5000, 5000);
+                        }
+                    }
+
+                    if (aborted)
+                    {
+                        TerminateAndDisposeProcess(respawned, "respawn aborted", cleanupEtw: true);
+                    }
+                    else
+                    {
+                        try { respawned.EnableRaisingEvents = true; } catch { }
+                    }
+                }
+            }, null, 2000, Timeout.Infinite);
         }
 
         public void Dispose()
         {
-            lock (_gate)
+            lock (_lifecycleLock)
             {
-                _disposed = true;
-                StopUnlocked("dispose");
+                Process oldProc;
+                bool hadSession;
+                lock (_gate)
+                {
+                    _disposed = true;
+                    DetachForStopUnlocked(out oldProc, out hadSession);
+                }
+                TerminateAndDisposeProcess(oldProc, "dispose", cleanupEtw: hadSession);
             }
         }
     }

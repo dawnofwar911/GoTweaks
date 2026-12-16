@@ -858,14 +858,11 @@ namespace XboxGamingBarHelper
 
         private static void RunningGame_PropertyChanged(object sender, PropertyChangedEventArgs e)
         {
-            // #66: drive PresentMon subprocess lifecycle from the same RunningGame signal.
-            // Wrap in try/catch in the caller so PresentMon faults never break profile flow.
-            OnRunningGameChangedForPresentMon();
-
             // Prevent reentrant profile handling
             if (isApplyingProfile)
             {
                 Logger.Debug("Skipping RunningGame_PropertyChanged - already applying profile");
+                OnRunningGameChangedForPresentMon();
                 return;
             }
 
@@ -983,6 +980,10 @@ namespace XboxGamingBarHelper
                 profileSwitchTime = DateTime.UtcNow;
                 isApplyingProfile = false;
             }
+
+            // #66: drive PresentMon subprocess lifecycle after profile restoration so
+            // profile switching and widget sync never wait on PresentMon/ETW teardown.
+            OnRunningGameChangedForPresentMon();
         }
 
     }
