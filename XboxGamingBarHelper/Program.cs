@@ -1025,7 +1025,12 @@ namespace XboxGamingBarHelper
                         catch (Exception ex) { Logger.Warn($"Failed to resync controller status on connect: {ex.Message}"); }
                     });
                 };
-                pipeServer.Disconnected += (s, e) => Logger.Info("Widget disconnected from Named Pipe");
+                pipeServer.Disconnected += (s, e) =>
+                {
+                    Logger.Info("Widget disconnected from Named Pipe");
+                    try { OnWidgetPipeDisconnectedForRewarm(); }
+                    catch (Exception ex) { Logger.Warn($"Failed to schedule post-resume widget re-warm on disconnect: {ex.Message}"); }
+                };
                 pipeServer.Start();
                 Logger.Info($"Named Pipe server started: {IPC.NamedPipeServer.FullPipePath}");
 
@@ -1898,6 +1903,7 @@ namespace XboxGamingBarHelper
             Logger.Info("Initialize callbacks.");
             systemManager.RunningGame.PropertyChanged += RunningGame_PropertyChanged;
             systemManager.ResumeFromSleep += SystemManager_ResumeFromSleep;
+            Microsoft.Win32.SystemEvents.SessionSwitch += SystemEvents_SessionSwitch;
             systemManager.SuspendingToSleep += SystemManager_SuspendingToSleep;
             systemManager.PowerSourceChanged += SystemManager_PowerSourceChanged;
 
@@ -2273,11 +2279,19 @@ namespace XboxGamingBarHelper
             Logger.Info("Main loop exited");
         }
 
+        private static void SystemEvents_SessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            if (e.Reason != Microsoft.Win32.SessionSwitchReason.SessionUnlock) return;
+            try { OnSessionUnlockedForWidgetRewarm(); }
+            catch (Exception ex) { Logger.Warn($"SessionUnlock widget re-warm handler threw: {ex.Message}"); }
+        }
+
         /// <summary>
         /// Disposes all managers to free resources
         /// </summary>
         private static void DisposeManagers()
         {
+            try { Microsoft.Win32.SystemEvents.SessionSwitch -= SystemEvents_SessionSwitch; } catch { }
             Logger.Info("Disposing all managers...");
             if (Managers != null)
             {

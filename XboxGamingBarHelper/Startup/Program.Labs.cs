@@ -1427,14 +1427,110 @@ namespace XboxGamingBarHelper
         /// Focus GoTweaks widget by opening Game Bar and sending activation command to widget.
         /// Win+G is required to open Game Bar before widget can be activated.
         /// </summary>
+        private const string WidgetActivationUri =
+            "ms-gamebar:activate/PlayandBuildCustom.10365195AA1EC_8edemd50ez3gg_App_GamingWidget";
         private static long _lastWidgetForegroundTrueTicks = 0;
         private static long _pendingFocusAfterConnectTicks = 0;
+        private static long _lastProtocolActivationTicks = 0;
         private const int FocusPipeConfirmTimeoutMs = 2000;
         private const int FocusPipePollIntervalMs = 100;
         private const int PendingFocusConnectTtlSeconds = 15;
+        private const int ProtocolActivationCooldownMs = 8000;
+
+        // Post-resume silent background re-warm state: Windows can revoke the widget's
+        // ExtendedExecution session (~10s after wake) and close it, leaving the pipe dead.
+        private static readonly object _rewarmLock = new object();
+        private static int _resumeRewarmGeneration = 0;
+        private static long _lastResumeFromSleepUtcTicks = 0;
+        private static int _lastRewarmedGeneration = 0;
+        private static long _lastAutoRewarmUtcTicks = 0;
+        private const int PostResumeDisconnectWindowSeconds = 60;
+        private const int PostResumeCheckDelayMs = 15000;
+        private const int PostResumeDisconnectRewarmDelayMs = 3000;
+        private const int AutoRewarmMinIntervalSeconds = 30;
+
+        internal static void OnResumeFromSleepForWidgetRewarm()
+        {
+            int gen = System.Threading.Interlocked.Increment(ref _resumeRewarmGeneration);
+            System.Threading.Interlocked.Exchange(ref _lastResumeFromSleepUtcTicks, DateTime.UtcNow.Ticks);
+            ScheduleSilentWidgetRewarm(gen, PostResumeCheckDelayMs, "post-resume health check");
+        }
+
+        internal static void OnWidgetPipeDisconnectedForRewarm()
+        {
+            if (_isShuttingDown) return;
+            long lastResume = System.Threading.Interlocked.Read(ref _lastResumeFromSleepUtcTicks);
+            if (lastResume > 0 && (DateTime.UtcNow.Ticks - lastResume) <= TimeSpan.FromSeconds(PostResumeDisconnectWindowSeconds).Ticks)
+            {
+                int gen = System.Threading.Interlocked.CompareExchange(ref _resumeRewarmGeneration, 0, 0);
+                ScheduleSilentWidgetRewarm(gen, PostResumeDisconnectRewarmDelayMs, "post-resume pipe disconnect");
+            }
+        }
+
+        internal static void OnSessionUnlockedForWidgetRewarm()
+        {
+            if (_isShuttingDown || IsPipeConnected) return;
+            if (System.Threading.Interlocked.Read(ref _lastResumeFromSleepUtcTicks) <= 0) return;
+            int gen = System.Threading.Interlocked.Increment(ref _resumeRewarmGeneration);
+            ScheduleSilentWidgetRewarm(gen, PostResumeDisconnectRewarmDelayMs, "session unlock");
+        }
+
+        private static void ScheduleSilentWidgetRewarm(int expectedGeneration, int delayMs, string reason)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(delayMs);
+                    if (_isShuttingDown || IsPipeConnected) return;
+                    if (System.Threading.Interlocked.CompareExchange(ref _resumeRewarmGeneration, 0, 0) != expectedGeneration)
+                        return;
+                    if ((DateTime.UtcNow.Ticks - System.Threading.Interlocked.Read(ref _lastProtocolActivationTicks))
+                        < TimeSpan.FromMilliseconds(ProtocolActivationCooldownMs).Ticks)
+                        return;
+
+                    lock (_rewarmLock)
+                    {
+                        if (_lastRewarmedGeneration == expectedGeneration) return;
+                        if ((DateTime.UtcNow.Ticks - _lastAutoRewarmUtcTicks) < TimeSpan.FromSeconds(AutoRewarmMinIntervalSeconds).Ticks)
+                            return;
+                        _lastRewarmedGeneration = expectedGeneration;
+                        _lastAutoRewarmUtcTicks = DateTime.UtcNow.Ticks;
+                    }
+
+                    // Do NOT set _pendingFocusAfterConnectTicks or send Win+G here: Game Bar
+                    // cold-starts the widget silently in PinnedOnly/Visible=False without popping
+                    // open the overlay.
+                    if (Services.UnelevatedLauncher.ShellOpen(WidgetActivationUri))
+                    {
+                        Logger.Info($"Labs: Silently re-warmed widget in background via protocol URI (reason={reason})");
+                    }
+                    else
+                    {
+                        lock (_rewarmLock)
+                        {
+                            if (_lastRewarmedGeneration == expectedGeneration)
+                                _lastRewarmedGeneration = 0;
+                        }
+                        Logger.Warn($"Labs: Silent background widget re-warm failed to launch URI (reason={reason})");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lock (_rewarmLock)
+                    {
+                        if (_lastRewarmedGeneration == expectedGeneration)
+                            _lastRewarmedGeneration = 0;
+                    }
+                    Logger.Warn($"Labs: Silent widget re-warm threw ({reason}): {ex.Message}");
+                }
+            });
+        }
 
         internal static void TryCompletePendingFocusOnConnect()
         {
+            System.Threading.Interlocked.Exchange(ref _lastProtocolActivationTicks, 0);
+
             long pendingTicks = System.Threading.Interlocked.Read(ref _pendingFocusAfterConnectTicks);
             if (pendingTicks == 0) return;
             if ((DateTime.UtcNow.Ticks - pendingTicks) > TimeSpan.FromSeconds(PendingFocusConnectTtlSeconds).Ticks)
@@ -1450,10 +1546,18 @@ namespace XboxGamingBarHelper
                 try
                 {
                     // Wait for the freshly cold-started widget to register its pipe handler
-                    // and finish initial batch sync, then explicitly activate it so it doesn't
-                    // remain hidden (Visible=False) after ms-gamebar:activate.
+                    // and finish initial batch sync, then open Game Bar (if still hidden) and
+                    // explicitly activate the widget so it doesn't remain in PinnedOnly/Visible=False.
                     await Task.Delay(700);
                     if (!IsPipeConnected) return;
+
+                    if (System.Threading.Interlocked.Read(ref _lastWidgetForegroundTrueTicks) < pendingTicks)
+                    {
+                        SendKeyboardShortcutViaInputInjector("Win+G");
+                        Logger.Info("Labs: Sent Win+G before follow-up focus to open Game Bar for freshly connected widget");
+                        await Task.Delay(200);
+                        if (!IsPipeConnected) return;
+                    }
 
                     var pipeMsg = new Shared.IPC.PipeMessage
                     {
@@ -1554,22 +1658,33 @@ namespace XboxGamingBarHelper
                 {
                     try
                     {
-                        System.Threading.Interlocked.Exchange(ref _pendingFocusAfterConnectTicks, DateTime.UtcNow.Ticks);
-                        const string widgetActivationUri =
-                            "ms-gamebar:activate/PlayandBuildCustom.10365195AA1EC_8edemd50ez3gg_App_GamingWidget";
-                        if (Services.UnelevatedLauncher.ShellOpen(widgetActivationUri))
+                        long nowUtcTicks = DateTime.UtcNow.Ticks;
+                        System.Threading.Interlocked.Exchange(ref _pendingFocusAfterConnectTicks, nowUtcTicks);
+
+                        if (!IsPipeConnected
+                            && (nowUtcTicks - System.Threading.Interlocked.Read(ref _lastProtocolActivationTicks))
+                                < TimeSpan.FromMilliseconds(ProtocolActivationCooldownMs).Ticks)
                         {
-                            Logger.Info($"Labs: Requested widget activation via {widgetActivationUri}");
+                            Logger.Info("Labs: Widget cold-start activation already in flight - armed pending focus for pipe connect");
+                            return;
+                        }
+
+                        System.Threading.Interlocked.Exchange(ref _lastProtocolActivationTicks, nowUtcTicks);
+                        if (Services.UnelevatedLauncher.ShellOpen(WidgetActivationUri))
+                        {
+                            Logger.Info($"Labs: Requested widget activation via {WidgetActivationUri}");
                         }
                         else
                         {
                             System.Threading.Interlocked.Exchange(ref _pendingFocusAfterConnectTicks, 0);
+                            System.Threading.Interlocked.Exchange(ref _lastProtocolActivationTicks, 0);
                             Logger.Warn("Labs: Widget activation URI could not be launched");
                         }
                     }
                     catch (Exception pEx)
                     {
                         System.Threading.Interlocked.Exchange(ref _pendingFocusAfterConnectTicks, 0);
+                        System.Threading.Interlocked.Exchange(ref _lastProtocolActivationTicks, 0);
                         Logger.Error($"Labs: Failed to launch widget via protocol URI: {pEx.Message}");
                     }
                 }

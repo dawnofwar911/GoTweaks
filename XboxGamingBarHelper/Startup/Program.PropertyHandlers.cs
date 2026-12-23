@@ -97,6 +97,10 @@ namespace XboxGamingBarHelper
 
             // Re-apply current profile settings (TDP, CPU boost, EPP)
             CurrentProfile_PropertyChanged(sender, null);
+
+            // Windows can revoke the widget's ExtendedExecution keep-alive shortly after
+            // hibernate wake and close it; schedule a silent background re-warm check.
+            OnResumeFromSleepForWidgetRewarm();
         }
 
         // GPU Clock - DISABLED: Not supported by RyzenAdj on this hardware (returns error -1)
