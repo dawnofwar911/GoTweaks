@@ -585,6 +585,12 @@ namespace XboxGamingBarHelper.Services
                         downloadUrl = location.Substring(0, lastSlash + 1) + installerName;
                 }
 
+                if (ShouldExcludeCatalogEntry(title, category, null))
+                {
+                    Logger.Debug($"Lenovo driver catalog: excluded non-Windows/diagnostic entry '{title}' (category='{category}')");
+                    return null;
+                }
+
                 return new DriverEntry
                 {
                     Name = title,
@@ -736,6 +742,7 @@ namespace XboxGamingBarHelper.Services
             string version = "";
             string downloadUrl = "";
             string severity = "";
+            var osKeys = ExtractOsKeys(item, "OperatingSystemKeys");
             if (item.TryGetProperty("Files", out var filesEl) && filesEl.ValueKind == JsonValueKind.Array)
             {
                 JsonElement? primary = null;
@@ -758,7 +765,17 @@ namespace XboxGamingBarHelper.Services
                     downloadUrl = GetJsonString(primary.Value, "URL") ?? "";
                     // Lenovo priorities: "Recommended" / "Critical" / "Optional".
                     severity = GetJsonString(primary.Value, "Priority") ?? "";
+                    if (osKeys.Count == 0)
+                    {
+                        osKeys = ExtractOsKeys(primary.Value, "OperatingSystemKeys");
+                    }
                 }
+            }
+
+            if (ShouldExcludeCatalogEntry(title, category, osKeys))
+            {
+                Logger.Debug($"pcsupport API: excluded non-Windows/diagnostic entry '{title}' (category='{category}', os='{string.Join(",", osKeys)}')");
+                return null;
             }
 
             return new DriverEntry
@@ -770,6 +787,55 @@ namespace XboxGamingBarHelper.Services
                 DownloadUrl = downloadUrl.Trim(),
                 Severity = severity.Trim(),
             };
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex _excludedTitleRegex =
+            new System.Text.RegularExpressions.Regex(@"\b(linux|ubuntu|fedora|steamos|debian|suse|macos|diagnostics?)\b",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        private static bool ShouldExcludeCatalogEntry(string title, string category, List<string> osKeys)
+        {
+            string cat = (category ?? "").Trim();
+            if (cat.Equals("Diagnostic", StringComparison.OrdinalIgnoreCase)
+                || cat.Equals("Diagnostics", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(title) && _excludedTitleRegex.IsMatch(title))
+            {
+                return true;
+            }
+
+            if (osKeys != null && osKeys.Count > 0)
+            {
+                bool supportsWindowsOrIndependent = osKeys.Any(k =>
+                    !string.IsNullOrWhiteSpace(k) &&
+                    (k.IndexOf("windows", StringComparison.OrdinalIgnoreCase) >= 0
+                     || k.IndexOf("os independent", StringComparison.OrdinalIgnoreCase) >= 0));
+                if (!supportsWindowsOrIndependent)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static List<string> ExtractOsKeys(JsonElement obj, string propName)
+        {
+            var keys = new List<string>();
+            if (obj.ValueKind != JsonValueKind.Object) return keys;
+            if (!obj.TryGetProperty(propName, out var arr) || arr.ValueKind != JsonValueKind.Array) return keys;
+            foreach (var el in arr.EnumerateArray())
+            {
+                if (el.ValueKind == JsonValueKind.String)
+                {
+                    var s = el.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(s)) keys.Add(s);
+                }
+            }
+            return keys;
         }
 
         private static string GetJsonString(JsonElement obj, string name)
@@ -1169,6 +1235,8 @@ namespace XboxGamingBarHelper.Services
 
             if (!driverEligible && !appEligible)
             {
+                if (TryMatchTaggedSubComponents(entry, entryTokens, index)) return;
+
                 Logger.Info($"Lenovo driver match: '{entry.Name}' catalogVer='{entry.Version}' tokens=[{string.Join(",", entryTokens)}] bestDriver={driverDesc} bestApp={appDesc} → NotInstalled (both below {MinTokensForMatch}-token threshold)");
                 entry.InstalledVersion = "";
                 entry.UpdateStatus = DriverUpdateStatus.NotInstalled;
@@ -1196,6 +1264,139 @@ namespace XboxGamingBarHelper.Services
             // matches the installed driver's first two fields.
             entry.UpdateStatus = CompareVersions(entry.InstalledVersion, entry.Version);
             Logger.Info($"Lenovo driver match: '{entry.Name}' catalogVer='{entry.Version}' tokens=[{string.Join(",", entryTokens)}] bestDriver={driverDesc} bestApp={appDesc} → picked={(useApp ? "App" : "Driver")} installedVer='{entry.InstalledVersion}' status={entry.UpdateStatus}");
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex _taggedSubComponentRegex =
+            new System.Text.RegularExpressions.Regex(@"(?:^|[_\s;,/])([A-Za-z][A-Za-z0-9]{1,12})_(\d+(?:\.\d+)+)",
+                System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        private static readonly Dictionary<string, string[]> _subComponentDeviceKeywords =
+            new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["I2C"] = new[] { "i2c" },
+                ["PSP"] = new[] { "psp" },
+                ["GPIO"] = new[] { "gpio" },
+                ["SMBUS"] = new[] { "smbus" },
+                ["PMF"] = new[] { "pmf" },
+                ["PPM"] = new[] { "ppm" },
+                ["SFH"] = new[] { "sensor fusion", "sfh" },
+                ["MICROPEP"] = new[] { "micro pep", "micropep" },
+                ["UART"] = new[] { "uart" },
+                ["ACP"] = new[] { "audio coprocessor", "acp" },
+            };
+
+        private static bool TryMatchTaggedSubComponents(DriverEntry entry, HashSet<string> entryTokens, InstalledDriverIndex index)
+        {
+            if (string.IsNullOrWhiteSpace(entry?.Version) || index?.Drivers == null || index.Drivers.Count == 0)
+                return false;
+
+            var tagMatches = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (System.Text.RegularExpressions.Match m in _taggedSubComponentRegex.Matches(entry.Version))
+            {
+                string tag = m.Groups[1].Value;
+                string ver = m.Groups[2].Value;
+                if (!_subComponentDeviceKeywords.ContainsKey(tag)) continue;
+                if (ParseVersion(ver) == null) continue;
+                if (!tagMatches.ContainsKey(tag))
+                {
+                    tagMatches[tag] = ver;
+                }
+            }
+
+            if (tagMatches.Count == 0) return false;
+
+            Func<InstalledDriver, bool> vendorMatches = d =>
+            {
+                string hay = (d.DeviceName + " " + d.DriverProviderName).ToLowerInvariant();
+                if (entryTokens.Contains("amd"))
+                    return hay.Contains("amd") || hay.Contains("advanced micro devices");
+                if (entryTokens.Contains("intel"))
+                    return hay.Contains("intel");
+                if (entryTokens.Contains("qualcomm"))
+                    return hay.Contains("qualcomm");
+                return true;
+            };
+
+            var installedParts = new List<string>();
+            var matchedDevices = new List<string>();
+            string matchedProvider = "";
+            bool anyUpdateAvailable = false;
+
+            foreach (var kv in tagMatches)
+            {
+                string tag = kv.Key;
+                string catalogVerStr = kv.Value;
+                string[] keywords = _subComponentDeviceKeywords[tag];
+
+                InstalledDriver best = null;
+                long[] bestVer = null;
+
+                foreach (var d in index.Drivers)
+                {
+                    if (!vendorMatches(d)) continue;
+                    string devLower = (d.DeviceName ?? "").ToLowerInvariant();
+                    bool keywordHit = false;
+                    foreach (var kw in keywords)
+                    {
+                        if (devLower.Contains(kw))
+                        {
+                            keywordHit = true;
+                            break;
+                        }
+                    }
+                    if (!keywordHit) continue;
+
+                    var parsed = ParseVersion(d.DriverVersion);
+                    if (parsed == null) continue;
+
+                    if (best == null || CompareNumericTuples(parsed, bestVer) > 0)
+                    {
+                        best = d;
+                        bestVer = parsed;
+                    }
+                }
+
+                if (best == null) continue;
+
+                var catParsed = ParseVersion(catalogVerStr);
+                if (catParsed != null && CompareNumericTuples(bestVer, catParsed) < 0)
+                {
+                    anyUpdateAvailable = true;
+                }
+
+                installedParts.Add($"{tag.ToUpperInvariant()} {best.DriverVersion}");
+                matchedDevices.Add(best.DeviceName ?? "");
+                if (string.IsNullOrEmpty(matchedProvider) && !string.IsNullOrEmpty(best.DriverProviderName))
+                {
+                    matchedProvider = best.DriverProviderName;
+                }
+            }
+
+            if (installedParts.Count == 0) return false;
+
+            entry.InstalledVersion = string.Join(", ", installedParts);
+            entry.MatchedDeviceName = string.Join(", ", matchedDevices);
+            entry.MatchedProvider = matchedProvider;
+            entry.MatchScore = installedParts.Count + 1;
+            entry.UpdateStatus = anyUpdateAvailable ? DriverUpdateStatus.UpdateAvailable : DriverUpdateStatus.UpToDate;
+            Logger.Info($"Lenovo driver match (sub-components): '{entry.Name}' catalogVer='{entry.Version}' matched=[{entry.InstalledVersion}] status={entry.UpdateStatus}");
+            return true;
+        }
+
+        private static int CompareNumericTuples(long[] a, long[] b)
+        {
+            if (a == null && b == null) return 0;
+            if (a == null) return -1;
+            if (b == null) return 1;
+            int len = Math.Max(a.Length, b.Length);
+            for (int i = 0; i < len; i++)
+            {
+                long av = i < a.Length ? a[i] : 0;
+                long bv = i < b.Length ? b[i] : 0;
+                if (av < bv) return -1;
+                if (av > bv) return 1;
+            }
+            return 0;
         }
 
         private static bool LooksLikeBios(string s)
