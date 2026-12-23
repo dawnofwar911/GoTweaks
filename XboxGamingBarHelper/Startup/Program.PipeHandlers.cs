@@ -508,8 +508,9 @@ namespace XboxGamingBarHelper
                             if (forceObj is bool fb) force = fb;
                             else if (forceObj is string fs) bool.TryParse(fs, out force);
                         }
-                        var probe = (!force && Services.LenovoDriverCheckService.LastResult != null)
-                            ? Services.LenovoDriverCheckService.LastResult
+                        var last = Services.LenovoDriverCheckService.LastResult;
+                        var probe = (!force && last != null && last.FromPcSupport && last.Drivers != null && last.Drivers.Count > 0)
+                            ? last
                             : await Services.LenovoDriverCheckService.CheckAsync();
                         var json = probe.ToJson();
                         var response = new global::Windows.Foundation.Collections.ValueSet

@@ -275,6 +275,7 @@ namespace XboxGamingBar
 
                 var request = new Windows.Foundation.Collections.ValueSet();
                 request.Add("CheckDriverUpdates", true);
+                request.Add("ForceRefresh", true);
                 var response = await App.SendMessageAsync(request);
                 if (response == null)
                 {
@@ -804,6 +805,7 @@ namespace XboxGamingBar
                 if (!App.IsConnected) return;
                 var request = new Windows.Foundation.Collections.ValueSet();
                 request.Add("CheckDriverUpdates", true);
+                request.Add("ForceRefresh", true);
                 var response = await App.SendMessageAsync(request);
                 if (response == null) return;
                 if (response.TryGetValue("DriverUpdateResult", out var payloadObj) && payloadObj is string payload)

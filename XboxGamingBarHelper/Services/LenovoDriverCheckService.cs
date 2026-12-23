@@ -41,8 +41,12 @@ namespace XboxGamingBarHelper.Services
         // Shared HttpClient — small timeout so a hanging Lenovo endpoint doesn't
         // wedge the helper's pipe thread.
         private static readonly HttpClient _http = CreateHttpClient();
+        // Dedicated HttpClient for pcsupport.lenovo.com without GoTweaks/application/xml
+        // DefaultRequestHeaders (in .NET Framework HttpClient, per-request headers merge
+        // with DefaultRequestHeaders rather than overwriting them).
+        private static readonly HttpClient _pcSupportHttp = CreatePcSupportHttpClient();
 
-        private static HttpClient CreateHttpClient()
+        private static void EnsureTls12Plus()
         {
             // .NET Framework 4.8 defaults ServicePointManager.SecurityProtocol to
             // SystemDefault, which on older Windows installs still lets SSL3/TLS1.0
@@ -58,6 +62,11 @@ namespace XboxGamingBarHelper.Services
                 ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288;
             }
             catch { /* best-effort; don't block HttpClient creation */ }
+        }
+
+        private static HttpClient CreateHttpClient()
+        {
+            EnsureTls12Plus();
 
             var client = new HttpClient
             {
@@ -69,6 +78,21 @@ namespace XboxGamingBarHelper.Services
                 "GoTweaks/1.0 (Windows NT 11.0; Lenovo driver catalog check)");
             // The catalog is XML, per-package descriptors are XML too.
             client.DefaultRequestHeaders.Add("Accept", "application/xml, text/xml, */*");
+            return client;
+        }
+
+        private static HttpClient CreatePcSupportHttpClient()
+        {
+            EnsureTls12Plus();
+
+            var client = new HttpClient
+            {
+                Timeout = TimeSpan.FromSeconds(15),
+            };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent",
+                "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
             return client;
         }
 
@@ -98,13 +122,16 @@ namespace XboxGamingBarHelper.Services
                 // its own 8 s timeout.
                 try
                 {
-                    result.Drivers = await TryFetchDriversAsync(result.MachineTypeCode);
+                    var (drivers, fromPcSupport) = await TryFetchDriversAsync(result.MachineTypeCode);
+                    result.Drivers = drivers;
+                    result.FromPcSupport = fromPcSupport;
                     result.LiveFetchSucceeded = result.Drivers.Count > 0;
                 }
                 catch (Exception ex)
                 {
                     Logger.Debug($"Lenovo driver API probe failed: {ex.Message}");
                     result.Drivers = new List<DriverEntry>();
+                    result.FromPcSupport = false;
                     result.LiveFetchSucceeded = false;
                 }
 
@@ -423,19 +450,20 @@ namespace XboxGamingBarHelper.Services
         /// unrelated laptop. Iterating the family would mix drivers from
         /// completely different machines into the list.
         /// </summary>
-        private static async Task<List<DriverEntry>> TryFetchDriversAsync(string machineTypeCode)
+        private static async Task<(List<DriverEntry> drivers, bool fromPcSupport)> TryFetchDriversAsync(string machineTypeCode)
         {
             var entries = new List<DriverEntry>();
-            if (string.IsNullOrWhiteSpace(machineTypeCode)) return entries;
+            if (string.IsNullOrWhiteSpace(machineTypeCode)) return (entries, false);
 
             // 1) Primary: pcsupport web API (same data the driver-list page shows).
             var fromPcSupport = await TryFetchDriversFromPcSupportAsync(machineTypeCode);
             if (fromPcSupport.Count > 0)
             {
-                return fromPcSupport
+                var sorted = fromPcSupport
                     .OrderBy(e => e.Category ?? "", StringComparer.OrdinalIgnoreCase)
                     .ThenBy(e => e.Name ?? "", StringComparer.OrdinalIgnoreCase)
                     .ToList();
+                return (sorted, true);
             }
 
             // 2) Fallback: LSU XML catalog. Win11 then Win10 (older products
@@ -462,7 +490,7 @@ namespace XboxGamingBarHelper.Services
             if (packages == null || packages.Count == 0)
             {
                 Logger.Info($"Lenovo driver catalog: pcsupport returned 0 AND no LSU catalog for MT {machineTypeCode} — user can use the Open Driver Page button.");
-                return entries;
+                return (entries, false);
             }
 
             // Expand each package's per-package XML into a full DriverEntry.
@@ -483,7 +511,7 @@ namespace XboxGamingBarHelper.Services
                 .ThenBy(e => e.Name ?? "", StringComparer.OrdinalIgnoreCase)
                 .ToList();
             Logger.Info($"Lenovo driver catalog: MT {machineTypeCode} via {workingUrl} → {entries.Count} expanded drivers");
-            return entries;
+            return (entries, false);
         }
 
         /// <summary>
@@ -585,7 +613,7 @@ namespace XboxGamingBarHelper.Services
                         downloadUrl = location.Substring(0, lastSlash + 1) + installerName;
                 }
 
-                if (ShouldExcludeCatalogEntry(title, category, null))
+                if (ShouldExcludeCatalogEntry(title, category, null, null))
                 {
                     Logger.Debug($"Lenovo driver catalog: excluded non-Windows/diagnostic entry '{title}' (category='{category}')");
                     return null;
@@ -654,61 +682,82 @@ namespace XboxGamingBarHelper.Services
             if (string.IsNullOrWhiteSpace(machineTypeCode)) return entries;
 
             string url = $"https://pcsupport.lenovo.com/us/en/api/v4/downloads/drivers?productId={machineTypeCode}";
-            string body;
-            try
+            const int maxAttempts = 2;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                var request = new HttpRequestMessage(HttpMethod.Get, url);
-                // Shared _http has a GoTweaks User-Agent which Cloudflare
-                // blocks on this host — overwrite with a browser UA per-request.
-                request.Headers.TryAddWithoutValidation("User-Agent",
-                    "Mozilla/5.0 (Windows NT 11.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-                request.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
-                request.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
-                request.Headers.TryAddWithoutValidation("Referer",
-                    $"https://pcsupport.lenovo.com/us/en/products/{machineTypeCode}/downloads/driver-list");
-
-                using var response = await _http.SendAsync(request);
-                if (!response.IsSuccessStatusCode)
+                entries.Clear();
+                string body = null;
+                try
                 {
-                    Logger.Warn($"pcsupport API: {url} → HTTP {(int)response.StatusCode} {response.ReasonPhrase}");
+                    var request = new HttpRequestMessage(HttpMethod.Get, url);
+                    request.Headers.TryAddWithoutValidation("Referer",
+                        $"https://pcsupport.lenovo.com/us/en/products/{machineTypeCode}/downloads/driver-list");
+
+                    using var response = await _pcSupportHttp.SendAsync(request);
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        Logger.Warn($"pcsupport API: {url} → HTTP {(int)response.StatusCode} {response.ReasonPhrase} (attempt {attempt}/{maxAttempts})");
+                        if (attempt < maxAttempts) { await Task.Delay(1500); continue; }
+                        return entries;
+                    }
+                    body = await response.Content.ReadAsStringAsync();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"pcsupport API: request failed (attempt {attempt}/{maxAttempts}) — {ex.GetType().Name}: {ex.Message}");
+                    if (attempt < maxAttempts) { await Task.Delay(1500); continue; }
                     return entries;
                 }
-                body = await response.Content.ReadAsStringAsync();
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn($"pcsupport API: request failed — {ex.GetType().Name}: {ex.Message}");
-                return entries;
-            }
-            if (string.IsNullOrWhiteSpace(body)) return entries;
-
-            try
-            {
-                using var doc = JsonDocument.Parse(body);
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) return entries;
-
-                if (!root.TryGetProperty("body", out var bodyObj) || bodyObj.ValueKind != JsonValueKind.Object)
+                if (string.IsNullOrWhiteSpace(body))
                 {
-                    Logger.Warn("pcsupport API: response missing 'body' object");
-                    return entries;
-                }
-                if (!bodyObj.TryGetProperty("DownloadItems", out var items) || items.ValueKind != JsonValueKind.Array)
-                {
-                    Logger.Warn("pcsupport API: response missing 'body.DownloadItems' array");
+                    Logger.Warn($"pcsupport API: empty response body (attempt {attempt}/{maxAttempts})");
+                    if (attempt < maxAttempts) { await Task.Delay(1500); continue; }
                     return entries;
                 }
 
-                foreach (var item in items.EnumerateArray())
+                int rawCount = 0;
+                int excludedCount = 0;
+                try
                 {
-                    var entry = ParsePcSupportEntry(item);
-                    if (entry != null) entries.Add(entry);
+                    using var doc = JsonDocument.Parse(body);
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) return entries;
+
+                    if (!root.TryGetProperty("body", out var bodyObj) || bodyObj.ValueKind != JsonValueKind.Object)
+                    {
+                        Logger.Warn($"pcsupport API: response missing 'body' object (attempt {attempt}/{maxAttempts})");
+                        if (attempt < maxAttempts) { await Task.Delay(1500); continue; }
+                        return entries;
+                    }
+                    if (!bodyObj.TryGetProperty("DownloadItems", out var items) || items.ValueKind != JsonValueKind.Array)
+                    {
+                        Logger.Warn($"pcsupport API: response missing 'body.DownloadItems' array (attempt {attempt}/{maxAttempts})");
+                        if (attempt < maxAttempts) { await Task.Delay(1500); continue; }
+                        return entries;
+                    }
+
+                    rawCount = items.GetArrayLength();
+                    if (rawCount == 0 && attempt < maxAttempts)
+                    {
+                        Logger.Warn($"pcsupport API: MT {machineTypeCode} returned 0 raw DownloadItems (len={body.Length}); retrying once...");
+                        await Task.Delay(1500);
+                        continue;
+                    }
+
+                    foreach (var item in items.EnumerateArray())
+                    {
+                        var entry = ParsePcSupportEntry(item);
+                        if (entry != null) entries.Add(entry);
+                        else excludedCount++;
+                    }
+                    Logger.Info($"pcsupport API: MT {machineTypeCode} → {entries.Count} drivers kept ({rawCount} raw, {excludedCount} excluded)");
+                    return entries;
                 }
-                Logger.Info($"pcsupport API: MT {machineTypeCode} → {entries.Count} drivers parsed");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn($"pcsupport API: JSON parse failed — {ex.Message}");
+                catch (Exception ex)
+                {
+                    Logger.Warn($"pcsupport API: JSON parse failed (attempt {attempt}/{maxAttempts}) — {ex.Message}");
+                    if (attempt < maxAttempts) { await Task.Delay(1500); continue; }
+                }
             }
             return entries;
         }
@@ -725,11 +774,13 @@ namespace XboxGamingBarHelper.Services
             string title = GetJsonString(item, "Title") ?? "";
             if (string.IsNullOrWhiteSpace(title)) return null;
 
-            // Category is an object { Name, Classify, ID } — only Name is user-facing.
+            // Category is an object { Name, Classify, ID } — Name is user-facing, Classify is locale-invariant.
             string category = "";
+            string categoryClassify = "";
             if (item.TryGetProperty("Category", out var catEl) && catEl.ValueKind == JsonValueKind.Object)
             {
                 category = GetJsonString(catEl, "Name") ?? "";
+                categoryClassify = GetJsonString(catEl, "Classify") ?? "";
             }
 
             // Release date: prefer Updated.Unix (last-updated), fall back to
@@ -772,9 +823,9 @@ namespace XboxGamingBarHelper.Services
                 }
             }
 
-            if (ShouldExcludeCatalogEntry(title, category, osKeys))
+            if (ShouldExcludeCatalogEntry(title, category, categoryClassify, osKeys))
             {
-                Logger.Debug($"pcsupport API: excluded non-Windows/diagnostic entry '{title}' (category='{category}', os='{string.Join(",", osKeys)}')");
+                Logger.Debug($"pcsupport API: excluded non-Windows/diagnostic entry '{title}' (category='{category}', classify='{categoryClassify}', os='{string.Join(",", osKeys)}')");
                 return null;
             }
 
@@ -793,11 +844,17 @@ namespace XboxGamingBarHelper.Services
             new System.Text.RegularExpressions.Regex(@"\b(linux|ubuntu|fedora|steamos|debian|suse|macos|diagnostics?)\b",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
-        private static bool ShouldExcludeCatalogEntry(string title, string category, List<string> osKeys)
+        private static bool ShouldExcludeCatalogEntry(string title, string category, string categoryClassify, List<string> osKeys)
         {
             string cat = (category ?? "").Trim();
             if (cat.Equals("Diagnostic", StringComparison.OrdinalIgnoreCase)
                 || cat.Equals("Diagnostics", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(categoryClassify)
+                && categoryClassify.IndexOf("diagnostic", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return true;
             }
@@ -1647,6 +1704,7 @@ namespace XboxGamingBarHelper.Services
         public string BiosVersion { get; set; } = "";
         public string DriverPageUrl { get; set; } = "";
         public bool LiveFetchSucceeded { get; set; }
+        public bool FromPcSupport { get; set; }
         public List<DriverEntry> Drivers { get; set; } = new List<DriverEntry>();
         public string ErrorMessage { get; set; } = "";
 
